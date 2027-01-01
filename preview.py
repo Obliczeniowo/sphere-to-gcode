@@ -12,11 +12,17 @@ from matplotlib.figure import Figure
 class GRBLViewer3DApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("Przeglądarka G-code (GRBL) + Podgląd 3D")
-        self.root.geometry("1350x760")
+        self.root.title("Przeglądarka G-code (GRBL) + Podgląd 3D z filtrem Z")
+        self.root.geometry("1380x800")
         self.root.configure(bg="#1e1e1e")
 
         self.aktualna_sciezka = None
+        self.segmenty_3d = []
+        self.granice_xyz = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        self.global_z_min = 0.0
+        self.global_z_max = 10.0
+        self._blokuj_aktualizacje_suwakow = False
+
         self._zbuduj_interfejs()
         self._konfiguruj_kolory_skladni()
 
@@ -58,8 +64,8 @@ class GRBLViewer3DApp:
 
         btn_przerysuj = tk.Button(
             toolbar,
-            text="Przerysuj podgląd 3D",
-            command=self.aktualizuj_podglad_3d,
+            text="Przerysuj z edytora",
+            command=self.przelicz_i_rysuj,
             bg="#6a1b9a",
             fg="white",
             activebackground="#8e24aa",
@@ -104,13 +110,13 @@ class GRBLViewer3DApp:
         )
         btn_zapisz.pack(side=tk.RIGHT)
 
-        # Podzielony widok: lewa strona (kod) | prawa strona (wykres 3D)
+        # Podzielony widok: lewa strona (kod) | prawa strona (wykres 3D + filtr Z)
         paned = tk.PanedWindow(self.root, orient=tk.HORIZONTAL, bg="#2d2d2d", sashwidth=6)
         paned.pack(fill=tk.BOTH, expand=True, padx=6, pady=6)
 
         # --- LEWY PANEL: EDYTOR KODU ---
         left_frame = tk.Frame(paned, bg="#1e1e1e")
-        paned.add(left_frame, width=560)
+        paned.add(left_frame, width=540)
 
         self.line_numbers = tk.Text(
             left_frame,
@@ -148,10 +154,109 @@ class GRBLViewer3DApp:
         self.text_area.bind("<Button-5>", self._on_mousewheel)
         self.text_area.bind("<KeyRelease>", self._on_text_change)
 
-        # --- PRAWY PANEL: PODGLĄD 3D MATPLOTLIB ---
+        # --- PRAWY PANEL: PODGLĄD 3D + FILTR Z ---
         right_frame = tk.Frame(paned, bg="#1e1e1e")
         paned.add(right_frame)
 
+        # Panel filtrowania po wysokości Z (na dole prawego panelu)
+        filter_frame = tk.Frame(right_frame, bg="#252526", padx=10, pady=8)
+        filter_frame.pack(side=tk.BOTTOM, fill=tk.X)
+
+        tk.Label(
+            filter_frame,
+            text="Filtr wysokości Z [mm]:",
+            bg="#252526",
+            fg="#ffffff",
+            font=("Segoe UI", 9, "bold"),
+        ).grid(row=0, column=0, sticky="w", padx=(0, 10))
+
+        # Suwak i pole Z MIN (od)
+        tk.Label(filter_frame, text="Z od:", bg="#252526", fg="#9cdcfe", font=("Segoe UI", 9)).grid(
+            row=0, column=1, padx=(0, 4)
+        )
+        self.z_min_var = tk.DoubleVar(value=0.0)
+        self.entry_z_min = tk.Entry(
+            filter_frame,
+            textvariable=self.z_min_var,
+            width=8,
+            bg="#1e1e1e",
+            fg="white",
+            insertbackground="white",
+            relief=tk.FLAT,
+            font=("Consolas", 9),
+        )
+        self.entry_z_min.grid(row=0, column=2, padx=(0, 8))
+        self.entry_z_min.bind("<Return>", self._on_entry_z_change)
+
+        self.scale_z_min = tk.Scale(
+            filter_frame,
+            from_=0.0,
+            to=10.0,
+            resolution=0.05,
+            orient=tk.HORIZONTAL,
+            variable=self.z_min_var,
+            command=self._on_slider_z_min,
+            showvalue=False,
+            bg="#252526",
+            fg="white",
+            troughcolor="#1e1e1e",
+            highlightthickness=0,
+            length=180,
+        )
+        self.scale_z_min.grid(row=0, column=3, padx=(0, 14))
+
+        # Suwak i pole Z MAX (do)
+        tk.Label(filter_frame, text="Z do:", bg="#252526", fg="#9cdcfe", font=("Segoe UI", 9)).grid(
+            row=0, column=4, padx=(0, 4)
+        )
+        self.z_max_var = tk.DoubleVar(value=10.0)
+        self.entry_z_max = tk.Entry(
+            filter_frame,
+            textvariable=self.z_max_var,
+            width=8,
+            bg="#1e1e1e",
+            fg="white",
+            insertbackground="white",
+            relief=tk.FLAT,
+            font=("Consolas", 9),
+        )
+        self.entry_z_max.grid(row=0, column=5, padx=(0, 8))
+        self.entry_z_max.bind("<Return>", self._on_entry_z_change)
+
+        self.scale_z_max = tk.Scale(
+            filter_frame,
+            from_=0.0,
+            to=10.0,
+            resolution=0.05,
+            orient=tk.HORIZONTAL,
+            variable=self.z_max_var,
+            command=self._on_slider_z_max,
+            showvalue=False,
+            bg="#252526",
+            fg="white",
+            troughcolor="#1e1e1e",
+            highlightthickness=0,
+            length=180,
+        )
+        self.scale_z_max.grid(row=0, column=6, padx=(0, 12))
+
+        btn_reset_z = tk.Button(
+            filter_frame,
+            text="Pełny zakres Z",
+            command=self.resetuj_filtr_z,
+            bg="#3c3c3c",
+            fg="white",
+            activebackground="#505050",
+            activeforeground="white",
+            relief=tk.FLAT,
+            padx=8,
+            pady=2,
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        )
+        btn_reset_z.grid(row=0, column=7)
+
+        # Wykres 3D Matplotlib
         self.fig = Figure(figsize=(6, 6), dpi=100, facecolor="#1e1e1e")
         self.ax = self.fig.add_subplot(111, projection="3d")
         self._stylizuj_osie_3d()
@@ -260,11 +365,10 @@ class GRBLViewer3DApp:
                     self.text_area.tag_add(tag, f"{nr_linii}.{start_col}", f"{nr_linii}.{end_col}")
 
     def _parsuj_gcode_do_3d(self, tresc: str):
-        """Parsuje komendy G0, G1, G2, G3 z tekstu G-code na segmenty punktów 3D."""
         segmenty = []
         akt_x, akt_y, akt_z = 0.0, 0.0, 0.0
         tryb_ruchu = "G0"
-        absolutny = True  # G90 domyślnie
+        absolutny = True
 
         wszystkie_x, wszystkie_y, wszystkie_z = [], [], []
 
@@ -291,7 +395,6 @@ class GRBLViewer3DApp:
                 else:
                     parametry[litera] = wartosc
 
-            # Jeśli linia zawiera ruch lub parametry ruchu
             if any(k in parametry for k in ("X", "Y", "Z", "I", "J")):
                 if absolutny:
                     nowy_x = parametry.get("X", akt_x)
@@ -318,12 +421,12 @@ class GRBLViewer3DApp:
                     kat_start = math.atan2(akt_y - cy, akt_x - cx)
                     kat_stop = math.atan2(nowy_y - cy, nowy_x - cx)
 
-                    if tryb_ruchu == "G2":  # Zgodnie ze wskazówkami zegara
+                    if tryb_ruchu == "G2":
                         roznica = kat_start - kat_stop
                         if roznica <= 1e-6:
                             roznica += 2 * math.pi
                         katy = np.linspace(kat_start, kat_start - roznica, 64)
-                    else:  # G3 - przeciwnie do wskazówek zegara
+                    else:
                         roznica = kat_stop - kat_start
                         if roznica <= 1e-6:
                             roznica += 2 * math.pi
@@ -345,17 +448,89 @@ class GRBLViewer3DApp:
 
         return segmenty, (wszystkie_x, wszystkie_y, wszystkie_z)
 
-    def aktualizuj_podglad_3d(self):
+    def przelicz_i_rysuj(self, reset_filtra: bool = True):
+        """Parsuje tekst z edytora, aktualizuje granice filtra Z oraz przerysowuje wykres 3D."""
         tresc = self.text_area.get("1.0", tk.END)
-        segmenty, (xs, ys, zs) = self._parsuj_gcode_do_3d(tresc)
+        self.segmenty_3d, (xs, ys, zs) = self._parsuj_gcode_do_3d(tresc)
 
+        if xs and ys and zs:
+            self.granice_xyz = (min(xs), max(xs), min(ys), max(ys), min(zs), max(zs))
+            self.global_z_min = round(min(zs), 3)
+            self.global_z_max = round(max(zs), 3)
+        else:
+            self.granice_xyz = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            self.global_z_min = 0.0
+            self.global_z_max = 10.0
+
+        self._blokuj_aktualizacje_suwakow = True
+        z_od = self.global_z_min
+        z_do = self.global_z_max if self.global_z_max > self.global_z_min else self.global_z_min + 1.0
+
+        self.scale_z_min.config(from_=z_od, to=z_do)
+        self.scale_z_max.config(from_=z_od, to=z_do)
+
+        if reset_filtra:
+            self.z_min_var.set(self.global_z_min)
+            self.z_max_var.set(self.global_z_max)
+        self._blokuj_aktualizacje_suwakow = False
+
+        self.rysuj_przefiltrowane_3d()
+
+    def resetuj_filtr_z(self):
+        self._blokuj_aktualizacje_suwakow = True
+        self.z_min_var.set(self.global_z_min)
+        self.z_max_var.set(self.global_z_max)
+        self._blokuj_aktualizacje_suwakow = False
+        self.rysuj_przefiltrowane_3d()
+
+    def _on_slider_z_min(self, val):
+        if self._blokuj_aktualizacje_suwakow:
+            return
+        v_min = float(val)
+        if v_min > self.z_max_var.get():
+            self._blokuj_aktualizacje_suwakow = True
+            self.z_max_var.set(v_min)
+            self._blokuj_aktualizacje_suwakow = False
+        self.rysuj_przefiltrowane_3d()
+
+    def _on_slider_z_max(self, val):
+        if self._blokuj_aktualizacje_suwakow:
+            return
+        v_max = float(val)
+        if v_max < self.z_min_var.get():
+            self._blokuj_aktualizacje_suwakow = True
+            self.z_min_var.set(v_max)
+            self._blokuj_aktualizacje_suwakow = False
+        self.rysuj_przefiltrowane_3d()
+
+    def _on_entry_z_change(self, event=None):
+        try:
+            v_min = float(str(self.entry_z_min.get()).replace(",", "."))
+            v_max = float(str(self.entry_z_max.get()).replace(",", "."))
+        except ValueError:
+            return
+
+        if v_min > v_max:
+            v_min, v_max = v_max, v_min
+
+        self._blokuj_aktualizacje_suwakow = True
+        self.z_min_var.set(round(v_min, 3))
+        self.z_max_var.set(round(v_max, 3))
+        self._blokuj_aktualizacje_suwakow = False
+        self.rysuj_przefiltrowane_3d()
+
+    def rysuj_przefiltrowane_3d(self):
+        """Rysuje wyłącznie segmenty mieszczące się w zadanym przedziale [z_filtr_min, z_filtr_max]."""
         self.ax.clear()
         self._stylizuj_osie_3d()
 
-        if not segmenty:
+        if not self.segmenty_3d:
             self.ax.set_title("Brak ścieżek ruchu do wyświetlenia", color="#cccccc")
             self.canvas.draw()
             return
+
+        filtr_min = self.z_min_var.get() - 1e-6
+        filtr_max = self.z_max_var.get() + 1e-6
 
         dodane_etykiety = set()
         style = {
@@ -365,18 +540,19 @@ class GRBLViewer3DApp:
             "G3": ("#c586c0", "-", 1.6, 0.95, "Łuk CCW (G3)"),
         }
 
-        for typ, punkty in segmenty:
-            px, py, pz = zip(*punkty)
-            kolor, styl_linii, grubosc, alpha, etykieta = style.get(typ, ("white", "-", 1.0, 1.0, typ))
-            label = etykieta if typ not in dodane_etykiety else ""
-            dodane_etykiety.add(typ)
-            self.ax.plot(px, py, pz, color=kolor, linestyle=styl_linii, linewidth=grubosc, alpha=alpha, label=label)
+        widoczne_segmenty = 0
 
-        # Wyrównanie skali osi 3D, aby okręgi nie były elipsami
-        min_x, max_x = min(xs), max(xs)
-        min_y, max_y = min(ys), max(ys)
-        min_z, max_z = min(zs), max(zs)
+        for typ, punkty in self.segmenty_3d:
+            zs_seg = [p[2] for p in punkty]
+            if min(zs_seg) >= filtr_min and max(zs_seg) <= filtr_max:
+                px, py, pz = zip(*punkty)
+                kolor, styl_linii, grubosc, alpha, etykieta = style.get(typ, ("white", "-", 1.0, 1.0, typ))
+                label = etykieta if typ not in dodane_etykiety else ""
+                dodane_etykiety.add(typ)
+                self.ax.plot(px, py, pz, color=kolor, linestyle=styl_linii, linewidth=grubosc, alpha=alpha, label=label)
+                widoczne_segmenty += 1
 
+        min_x, max_x, min_y, max_y, min_z, max_z = self.granice_xyz
         srodek_x = (min_x + max_x) / 2.0
         srodek_y = (min_y + max_y) / 2.0
         srodek_z = (min_z + max_z) / 2.0
@@ -388,21 +564,29 @@ class GRBLViewer3DApp:
         self.ax.set_zlim(srodek_z - rozpietosc, srodek_z + rozpietosc)
         self.ax.set_box_aspect([1, 1, 1])
 
-        self.ax.set_title("Ścieżka narzędzia 3D (środek freza)", fontsize=10)
-        legenda = self.ax.legend(loc="upper right", facecolor="#252526", edgecolor="#444444", fontsize=8)
-        for tekst in legenda.get_texts():
-            tekst.set_color("white")
+        self.ax.set_title(
+            f"Widok 3D | Filtr Z: [{self.z_min_var.get():.2f} .. {self.z_max_var.get():.2f}] mm "
+            f"(segmenty: {widoczne_segmenty}/{len(self.segmenty_3d)})",
+            fontsize=9.5,
+        )
+
+        if dodane_etykiety:
+            legenda = self.ax.legend(loc="upper right", facecolor="#252526", edgecolor="#444444", fontsize=8)
+            for tekst in legenda.get_texts():
+                tekst.set_color("white")
 
         self.canvas.draw()
 
-    def _analizuj_zakres_roboczy(self, tresc: str) -> str:
-        _, (xs, ys, zs) = self._parsuj_gcode_do_3d(tresc)
-        liczba_linii = len(tresc.splitlines())
-
-        info_x = f"X: [{min(xs):.2f} .. {max(xs):.2f}]" if xs else "X: brak"
-        info_y = f"Y: [{min(ys):.2f} .. {max(ys):.2f}]" if ys else "Y: brak"
-        info_z = f"Z: [{min(zs):.2f} .. {max(zs):.2f}]" if zs else "Z: brak"
-        return f"Linie: {liczba_linii}  |  {info_x} mm  |  {info_y} mm  |  {info_z} mm"
+    def _formatuj_statystyki_paska(self, liczba_linii: int) -> str:
+        min_x, max_x, min_y, max_y, min_z, max_z = self.granice_xyz
+        if not self.segmenty_3d:
+            return f"Linie: {liczba_linii}  |  Brak współrzędnych ruchu"
+        return (
+            f"Linie: {liczba_linii}  |  "
+            f"X: [{min_x:.2f} .. {max_x:.2f}] mm  |  "
+            f"Y: [{min_y:.2f} .. {max_y:.2f}] mm  |  "
+            f"Z: [{min_z:.2f} .. {max_z:.2f}] mm"
+        )
 
     def otworz_plik(self):
         sciezka = filedialog.askopenfilename(
@@ -438,10 +622,10 @@ class GRBLViewer3DApp:
 
         self._aktualizuj_numery_linii()
         self._podswietl_skladnie()
-        self.aktualizuj_podglad_3d()
+        self.przelicz_i_rysuj(reset_filtra=True)
 
         nazwa = os.path.basename(sciezka)
-        statystyki = self._analizuj_zakres_roboczy(zawartosc)
+        statystyki = self._formatuj_statystyki_paska(len(zawartosc.splitlines()))
         self.root.title(f"Przeglądarka G-code (GRBL) + 3D - {nazwa}")
         self.status_var.set(f"Plik: {nazwa}  |  {statystyki}")
 
@@ -460,8 +644,8 @@ class GRBLViewer3DApp:
 
         self._aktualizuj_numery_linii()
         self._podswietl_skladnie()
-        self.aktualizuj_podglad_3d()
-        statystyki = self._analizuj_zakres_roboczy(nowa_tresc)
+        self.przelicz_i_rysuj(reset_filtra=False)
+        statystyki = self._formatuj_statystyki_paska(len(oczyszczone_linie))
         self.status_var.set(f"Oczyszczono pod GRBL  |  {statystyki}")
 
     def zapisz_jako(self):
